@@ -4,9 +4,14 @@ from dotenv import load_dotenv
 from livekit import agents
 from livekit.agents import Agent, AgentServer, AgentSession, JobContext, TurnHandlingOptions, room_io
 from livekit.agents import llm, stt, tts, inference
+from livekit.agents import ConversationItemAddedEvent
+from livekit.agents.llm import ChatMessage
 from livekit.plugins import noise_cancellation, silero
 
 load_dotenv()
+
+# Our own logger, so our metrics lines are easy to spot in the terminal
+logger = logging.getLogger("telenetix-agent")
 
 
 # Agent personality: Telenetix tech support, Hindi + English
@@ -69,11 +74,49 @@ async def entrypoint(ctx: JobContext):
             ]
         ),
         vad=vad,
-        # Semantic turn detection (built into the SDK, runs on LiveKit Inference)
+        # Semantic turn detection (built into the SDK, runs on LiveKit Inference).
+        # Preemptive generation is already on by default in this SDK version,
+        # so no extra flag is needed.
         turn_handling=TurnHandlingOptions(
             turn_detection=inference.TurnDetector(),
         ),
     )
+
+    # --- Metrics: per-turn latency ---
+    # Fires every time a message (the caller's or the agent's) is added to the conversation
+    @session.on("conversation_item_added")
+    def _on_conversation_item_added(ev: ConversationItemAddedEvent):
+        if not isinstance(ev.item, ChatMessage):
+            return
+        m = ev.item.metrics
+        if ev.item.role == "user":
+            logger.info(
+                "USER turn | transcription delay: %s s | end-of-turn delay: %s s",
+                m.get("transcription_delay"),
+                m.get("end_of_turn_delay"),
+            )
+        elif ev.item.role == "assistant":
+            logger.info(
+                "AGENT turn | e2e latency (TTFA): %s s | LLM TTFT: %s s | TTS TTFB: %s s",
+                m.get("e2e_latency"),
+                m.get("llm_node_ttft"),
+                m.get("tts_node_ttfb"),
+            )
+
+    # --- Metrics: usage summary when the session ends ---
+    async def log_usage():
+        for u in session.usage.model_usage:
+            logger.info(
+                "USAGE | %s/%s | input tokens: %s | output tokens: %s | characters: %s | audio seconds: %s",
+                u.provider,
+                u.model,
+                getattr(u, "input_tokens", None),
+                getattr(u, "output_tokens", None),
+                getattr(u, "characters_count", None),
+                getattr(u, "audio_duration", None),
+            )
+
+    ctx.add_shutdown_callback(log_usage)
 
     await session.start(
         agent=Assistant(),
