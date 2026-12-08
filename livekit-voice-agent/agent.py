@@ -4,14 +4,81 @@ from dotenv import load_dotenv
 from livekit import agents
 from livekit.agents import Agent, AgentServer, AgentSession, JobContext, TurnHandlingOptions, room_io
 from livekit.agents import llm, stt, tts, inference
-from livekit.agents import ConversationItemAddedEvent
+from livekit.agents import ConversationItemAddedEvent, RunContext, ToolError, function_tool
 from livekit.agents.llm import ChatMessage
 from livekit.plugins import noise_cancellation, silero
 
 load_dotenv()
 
-# Our own logger, so our metrics lines are easy to spot in the terminal
+# Our own logger, so our metrics and tool lines are easy to spot in the terminal
 logger = logging.getLogger("telenetix-agent")
+
+
+# ---------------------------------------------------------------------------
+# Knowledge base: the only troubleshooting steps the agent may give callers.
+# STARTER CONTENT: generic first-line checks only. Replace or extend these with
+# the real steps from the Telenetix product manuals.
+# An entry matches when any of its keywords appears in the issue description.
+# ---------------------------------------------------------------------------
+LOGIN = {
+    "keywords": ["login", "log in", "sign in", "password", "locked", "access"],
+    "steps": [
+        "Log out completely, close the browser tab, and log in again.",
+        "Check that the username and password are typed correctly and Caps Lock is off.",
+        "If it still fails, ask the caller's admin to confirm the account is active and has the right permissions.",
+    ],
+}
+AUDIO = {
+    "keywords": ["audio", "sound", "hear", "voice", "microphone", "headset", "speaker", "echo", "mute"],
+    "steps": [
+        "Check that the headset is plugged in and selected as both the input and output device.",
+        "Allow microphone access for the site in the browser settings.",
+        "Close other apps that may be using the microphone, then reload the page.",
+    ],
+}
+CONNECTION = {
+    "keywords": ["slow", "lag", "disconnect", "connection", "internet", "network", "loading", "freez", "hang", "timeout"],
+    "steps": [
+        "Check that the internet connection is working and stable.",
+        "Reload the page, or try a different browser.",
+        "If it keeps happening, note the time and ask a human support engineer to check the server.",
+    ],
+}
+DATA = {
+    "keywords": ["report", "recording", "missing", "empty", "not found", "no data", "export", "download", "playback"],
+    "steps": [
+        "Check that the date range and filters are set correctly.",
+        "Check that the logged-in user has permission to view this data.",
+        "Reload the page and try again.",
+    ],
+}
+
+KNOWLEDGE_BASE = {
+    "TxContact": [LOGIN, AUDIO, CONNECTION],
+    "TxHelpdesk": [LOGIN, CONNECTION],
+    "TxDialer": [LOGIN, AUDIO, CONNECTION],
+    "TxSmartQConsole": [LOGIN, CONNECTION],
+    "TxReport": [LOGIN, DATA, CONNECTION],
+    "TxRecord": [LOGIN, AUDIO, DATA, CONNECTION],
+}
+
+
+def _normalize(text: str) -> str:
+    # "TX help desk" -> "txhelpdesk": lowercase and keep only letters and digits
+    return "".join(ch for ch in text.lower() if ch.isalnum())
+
+
+PRODUCT_LOOKUP = {_normalize(name): name for name in KNOWLEDGE_BASE}
+
+
+def _find_product(spoken_name: str) -> str | None:
+    key = _normalize(spoken_name)
+    if len(key) < 4:
+        return None
+    for normalized_name, name in PRODUCT_LOOKUP.items():
+        if key == normalized_name or key in normalized_name:
+            return name
+    return None
 
 
 # Agent personality: Telenetix tech support, Hindi + English
@@ -26,8 +93,10 @@ class Assistant(Agent):
                 "TxSmartQConsole (queue and admin console), TxReport (reports), and TxRecord (call recording). "
                 "First find out which product the caller is using and what exactly is going wrong, "
                 "asking one short question at a time. "
-                "Then guide them through simple checks step by step, such as logging out and back in, "
-                "checking their internet connection, headset and microphone, browser, or user permissions. "
+                "Once you know the product and the problem, call the lookup_troubleshooting_steps tool "
+                "and guide the caller through the steps it returns, one step at a time, "
+                "waiting for them to confirm each one. "
+                "Only give troubleshooting steps that come from the tool. "
                 "Never guess product features or settings you are not sure about; say you will check with the team instead. "
                 "For server, licensing, installation or billing issues, or anything you cannot solve, "
                 "politely offer to raise a ticket and connect the caller to a human support engineer. "
@@ -37,6 +106,52 @@ class Assistant(Agent):
                 "Keep replies under 3 sentences."
             ),
         )
+
+    # The @function_tool decorator registers this method as a tool the LLM can call.
+    # The docstring is what the LLM reads to decide when and how to use it.
+    @function_tool()
+    async def lookup_troubleshooting_steps(
+        self,
+        context: RunContext,
+        product: str,
+        issue: str,
+    ) -> dict:
+        """Look up approved troubleshooting steps for a Telenetix product problem.
+
+        Call this once the caller has said which product they use and what is wrong.
+        Only give the caller steps that this tool returns.
+
+        Args:
+            product: The Telenetix product, such as TxContact, TxHelpdesk, TxDialer,
+                TxSmartQConsole, TxReport or TxRecord.
+            issue: A short description of the problem in English, for example
+                "cannot log in" or "no sound in headset", even if the caller spoke Hindi.
+        """
+        logger.info("TOOL lookup_troubleshooting_steps | product=%s | issue=%s", product, issue)
+
+        product_name = _find_product(product)
+        if product_name is None:
+            raise ToolError(
+                f"Unknown product: {product}. Known products: {', '.join(KNOWLEDGE_BASE)}. "
+                "Ask the caller which Telenetix product they mean."
+            )
+
+        issue_text = issue.lower()
+        steps: list[str] = []
+        for entry in KNOWLEDGE_BASE[product_name]:
+            if any(keyword in issue_text for keyword in entry["keywords"]):
+                for step in entry["steps"]:
+                    if step not in steps:
+                        steps.append(step)
+
+        if not steps:
+            raise ToolError(
+                f"No approved steps found for '{issue}' on {product_name}. "
+                "Do not guess. Tell the caller you will check with the team "
+                "and offer to connect them to a human support engineer."
+            )
+
+        return {"product": product_name, "steps": steps}
 
 
 server = AgentServer()
@@ -80,6 +195,8 @@ async def entrypoint(ctx: JobContext):
         turn_handling=TurnHandlingOptions(
             turn_detection=inference.TurnDetector(),
         ),
+        # MCP servers: not used yet. If Telenetix exposes TxHelpdesk or the CRM through
+        # an MCP server, add mcp_servers=[mcp.MCPServerHTTP(url="...")] here.
     )
 
     # --- Metrics: per-turn latency ---
