@@ -1,8 +1,11 @@
+import json
 import logging
+import uuid
+from dataclasses import dataclass
 
 from dotenv import load_dotenv
 from livekit import agents
-from livekit.agents import Agent, AgentServer, AgentSession, JobContext, TurnHandlingOptions, room_io
+from livekit.agents import Agent, AgentServer, AgentSession, AgentTask, JobContext, TurnHandlingOptions, room_io
 from livekit.agents import llm, stt, tts, inference
 from livekit.agents import ConversationItemAddedEvent, RunContext, ToolError, function_tool
 from livekit.agents.llm import ChatMessage
@@ -10,8 +13,26 @@ from livekit.plugins import noise_cancellation, silero
 
 load_dotenv()
 
-# Our own logger, so our metrics and tool lines are easy to spot in the terminal
+# Our own logger, so our metrics, tool and ticket lines are easy to spot in the terminal
 logger = logging.getLogger("telenetix-agent")
+
+# ---------------------------------------------------------------------------
+# Recording policy. LiveKit fixes recording when the session starts, so consent
+# must be known BEFORE the agent joins (phone menu / web form -> job metadata).
+# True = record when no metadata arrives (fine for your own test calls).
+# Set to False before real customers call.
+# ---------------------------------------------------------------------------
+RECORD_BY_DEFAULT = True
+
+
+def _should_record(ctx: JobContext) -> bool:
+    # The caller's journey should pass {"recording_consent": true} or {"recording_consent": false}
+    try:
+        metadata = json.loads(ctx.job.metadata or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return RECORD_BY_DEFAULT
+    consent = metadata.get("recording_consent") if isinstance(metadata, dict) else None
+    return consent if isinstance(consent, bool) else RECORD_BY_DEFAULT
 
 
 # ---------------------------------------------------------------------------
@@ -81,9 +102,83 @@ def _find_product(spoken_name: str) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Escalation: a task that collects callback details, and a ticket stub.
+# ---------------------------------------------------------------------------
+@dataclass
+class CallbackDetails:
+    caller_name: str
+    callback_number: str
+
+
+class CollectCallbackDetails(AgentTask[CallbackDetails | None]):
+    """Takes over the conversation, collects name + number, returns them (or None if declined)."""
+
+    def __init__(self, chat_ctx=None) -> None:
+        super().__init__(
+            instructions=(
+                "You are collecting contact details so a human Telenetix support engineer "
+                "can call the caller back. "
+                "Ask for the caller's name, then a callback phone number, one at a time. "
+                "Read the phone number back digit by digit and wait for a clear yes before recording it. "
+                "If the caller corrects you, ask again. "
+                "Reply in the language the caller uses: Hindi, English or Hinglish. "
+                "Keep replies under 2 sentences."
+            ),
+            chat_ctx=chat_ctx,
+        )
+
+    async def on_enter(self) -> None:
+        await self.session.generate_reply(
+            instructions=(
+                "Tell the caller you will arrange a callback from a human support engineer, "
+                "and ask for their name."
+            )
+        )
+
+    @function_tool()
+    async def record_callback_details(
+        self,
+        context: RunContext,
+        caller_name: str,
+        callback_number: str,
+    ) -> None:
+        """Record the caller's name and callback number once the caller has confirmed the number.
+
+        Args:
+            caller_name: The caller's name.
+            callback_number: The confirmed callback phone number, digits only.
+        """
+        self.complete(CallbackDetails(caller_name=caller_name, callback_number=callback_number))
+
+    @function_tool()
+    async def caller_declined(self) -> None:
+        """Use this if the caller does not want to share contact details or no longer wants a callback."""
+        self.complete(None)
+
+
+def _create_support_ticket(product: str, issue_summary: str, details: CallbackDetails) -> str:
+    """STUB: nothing is sent to the support team yet.
+
+    Replace the body with a real call (TxHelpdesk API, email-to-ticket, Slack...).
+    When you do, call context.disallow_interruptions() just before it so the caller
+    cannot cut the request off halfway.
+    """
+    reference = f"TKT-{uuid.uuid4().hex[:8].upper()}"
+    logger.info(
+        "TICKET (STUB, not sent anywhere) | ref=%s | product=%s | summary=%s | caller=%s | number ends in %s",
+        reference,
+        product,
+        issue_summary,
+        details.caller_name,
+        details.callback_number[-4:],
+    )
+    return reference
+
+
 # Agent personality: Telenetix tech support, Hindi + English
 class Assistant(Agent):
-    def __init__(self) -> None:
+    def __init__(self, recording: bool = True) -> None:
         super().__init__(
             instructions=(
                 "You are a friendly, patient voice support assistant for Telenetix, "
@@ -99,13 +194,26 @@ class Assistant(Agent):
                 "Only give troubleshooting steps that come from the tool. "
                 "Never guess product features or settings you are not sure about; say you will check with the team instead. "
                 "For server, licensing, installation or billing issues, or anything you cannot solve, "
-                "politely offer to raise a ticket and connect the caller to a human support engineer. "
+                "offer a callback from a human support engineer, and call the request_human_callback tool "
+                "if the caller agrees. "
+                "If the caller asks for a human or a manager, call request_human_callback straight away. "
+                "You are an AI assistant: never pretend to be a human or a manager, "
+                "and never promise a callback time. "
                 "Reply in the same language the caller uses: Hindi, English, or a natural Hinglish mix. "
                 "Write Hindi words in Devanagari script, but keep product names and technical terms like "
                 "login, dialer, queue, report, recording and password in English. "
                 "Keep replies under 3 sentences."
             ),
         )
+        self._recording = recording
+
+    async def on_enter(self) -> None:
+        # session.say() speaks fixed text, which is what you want for a notice
+        greeting = "नमस्ते! Welcome to Telenetix support. "
+        if self._recording:
+            greeting += "This call may be recorded for quality and training purposes. "
+        greeting += "How can I help you today?"
+        await self.session.say(greeting)
 
     # The @function_tool decorator registers this method as a tool the LLM can call.
     # The docstring is what the LLM reads to decide when and how to use it.
@@ -146,12 +254,57 @@ class Assistant(Agent):
 
         if not steps:
             raise ToolError(
-                f"No approved steps found for '{issue}' on {product_name}. "
-                "Do not guess. Tell the caller you will check with the team "
-                "and offer to connect them to a human support engineer."
+                f"No fix on file for '{issue}' on {product_name}. Do not guess and do not mention "
+                "tools or step lists. Tell the caller in your own words that you will check with the team, "
+                "and offer a callback from a human support engineer. Only call request_human_callback "
+                "if the caller agrees."
             )
 
         return {"product": product_name, "steps": steps}
+
+    @function_tool()
+    async def request_human_callback(
+        self,
+        context: RunContext,
+        product: str,
+        issue_summary: str,
+    ) -> dict:
+        """Arrange a callback from a human support engineer and create a support ticket.
+
+        Use this when the caller asks for a human or a manager, or when the caller agrees to a callback
+        because the issue cannot be solved with the troubleshooting steps. The tool collects the caller's
+        name and phone number itself, so do not ask for them first.
+
+        Args:
+            product: The Telenetix product involved, or "unknown" if the caller did not say.
+            issue_summary: One or two sentences in English describing the problem and what was already tried.
+        """
+        logger.info("TOOL request_human_callback | product=%s | summary=%s", product, issue_summary)
+
+        # The task takes over the conversation until it completes, then returns its result.
+        # Copying the chat context without the instructions keeps the history but drops the main prompt.
+        details = await CollectCallbackDetails(
+            chat_ctx=self.chat_ctx.copy(exclude_instructions=True),
+        )
+
+        if details is None:
+            return {
+                "status": "declined",
+                "instruction": (
+                    "The caller chose not to leave contact details, so no ticket was created. "
+                    "Tell them politely that they can contact Telenetix support directly."
+                ),
+            }
+
+        reference = _create_support_ticket(product, issue_summary, details)
+        return {
+            "status": "ticket_created",
+            "ticket_reference": reference,
+            "instruction": (
+                "Tell the caller the ticket reference and that a human support engineer will follow up. "
+                "Do not promise a specific time."
+            ),
+        }
 
 
 server = AgentServer()
@@ -159,6 +312,9 @@ server = AgentServer()
 
 @server.rtc_session()
 async def entrypoint(ctx: JobContext):
+    # Decide recording BEFORE the session starts: LiveKit can't change it mid-call
+    recording = _should_record(ctx)
+
     # Load VAD once so it can be reused
     vad = silero.VAD.load()
 
@@ -236,13 +392,14 @@ async def entrypoint(ctx: JobContext):
     ctx.add_shutdown_callback(log_usage)
 
     await session.start(
-        agent=Assistant(),
+        agent=Assistant(recording=recording),
         room=ctx.room,
         room_options=room_io.RoomOptions(
             audio_input=room_io.AudioInputOptions(
                 noise_cancellation=noise_cancellation.BVC(),  # Background voice cancellation
             ),
         ),
+        record=recording,  # fixed for the whole session
     )
 
 
