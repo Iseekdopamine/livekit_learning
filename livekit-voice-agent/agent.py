@@ -1,32 +1,62 @@
 import json
 import logging
-import uuid
+import os
+import secrets
 from dataclasses import dataclass
 
+import aiohttp
 from dotenv import load_dotenv
 from livekit import agents
-from livekit.agents import Agent, AgentServer, AgentSession, AgentTask, JobContext, TurnHandlingOptions, room_io
-from livekit.agents import llm, stt, tts, inference
-from livekit.agents import ConversationItemAddedEvent, RunContext, ToolError, function_tool
+from livekit.agents import (
+    APIConnectOptions,
+    Agent,
+    AgentServer,
+    AgentSession,
+    AgentTask,
+    ConversationItemAddedEvent,
+    JobContext,
+    RunContext,
+    ToolError,
+    function_tool,
+    inference,
+    llm,
+    room_io,
+    stt,
+    tts,
+)
 from livekit.agents.llm import ChatMessage
-from livekit.plugins import noise_cancellation, silero
+from livekit.agents.voice.agent_session import SessionConnectOptions
+from livekit.plugins import noise_cancellation, sarvam
 
 load_dotenv()
 
-# Our own logger, so our metrics, tool and ticket lines are easy to spot in the terminal
+# ---------------------------------------------------------------------------
+# Environment variables (.env locally; load them as secrets for the deployed agent):
+#   SARVAM_API_KEY      required
+#   TICKET_WEBHOOK_URL  optional: where callback requests are sent
+#                       (a Slack-style incoming webhook, or any endpoint that accepts JSON)
+#   RECORD_BY_DEFAULT   optional: "true" records sessions that arrive without consent
+#                       metadata. For your own test calls only.
+# ---------------------------------------------------------------------------
 logger = logging.getLogger("telenetix-agent")
+
+# Sarvam's plugin logs every partial transcript at DEBUG: noisy, and it stores caller speech in logs
+logging.getLogger("livekit.plugins.sarvam.log").setLevel(logging.INFO)
+
+# Speech recognition language. "hi-IN" works for Hindi and Hinglish.
+# Try "auto" if English-only callers get poor transcripts.
+STT_LANGUAGE = "hi-IN"
 
 # ---------------------------------------------------------------------------
 # Recording policy. LiveKit fixes recording when the session starts, so consent
-# must be known BEFORE the agent joins (phone menu / web form -> job metadata).
-# True = record when no metadata arrives (fine for your own test calls).
-# Set to False before real customers call.
+# must be known BEFORE the agent joins (web form / phone menu -> job metadata
+# like {"recording_consent": true}). With no metadata, fall back to this default.
 # ---------------------------------------------------------------------------
-RECORD_BY_DEFAULT = True
+RECORD_BY_DEFAULT = os.getenv("RECORD_BY_DEFAULT", "false").strip().lower() in ("1", "true", "yes")
+TICKET_WEBHOOK_URL = os.getenv("TICKET_WEBHOOK_URL", "").strip()
 
 
 def _should_record(ctx: JobContext) -> bool:
-    # The caller's journey should pass {"recording_consent": true} or {"recording_consent": false}
     try:
         metadata = json.loads(ctx.job.metadata or "{}")
     except (json.JSONDecodeError, TypeError):
@@ -36,10 +66,8 @@ def _should_record(ctx: JobContext) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Knowledge base: the only troubleshooting steps the agent may give callers.
-# STARTER CONTENT: generic first-line checks only. Replace or extend these with
-# the real steps from the Telenetix product manuals.
-# An entry matches when any of its keywords appears in the issue description.
+# Knowledge base & domain keyterms
+# STARTER CONTENT: generic first-line checks. Replace with steps from the product manuals.
 # ---------------------------------------------------------------------------
 LOGIN = {
     "keywords": ["login", "log in", "sign in", "password", "locked", "access"],
@@ -83,9 +111,10 @@ KNOWLEDGE_BASE = {
     "TxRecord": [LOGIN, AUDIO, DATA, CONNECTION],
 }
 
+TELENETIX_KEYTERMS = ["Telenetix", *KNOWLEDGE_BASE.keys()]
+
 
 def _normalize(text: str) -> str:
-    # "TX help desk" -> "txhelpdesk": lowercase and keep only letters and digits
     return "".join(ch for ch in text.lower() if ch.isalnum())
 
 
@@ -103,7 +132,7 @@ def _find_product(spoken_name: str) -> str | None:
 
 
 # ---------------------------------------------------------------------------
-# Escalation: a task that collects callback details, and a ticket stub.
+# Escalation: callback details task and ticket creation
 # ---------------------------------------------------------------------------
 @dataclass
 class CallbackDetails:
@@ -131,8 +160,8 @@ class CollectCallbackDetails(AgentTask[CallbackDetails | None]):
     async def on_enter(self) -> None:
         await self.session.generate_reply(
             instructions=(
-                "Tell the caller you will arrange a callback from a human support engineer, "
-                "and ask for their name."
+                "Ask for the caller's name in one short sentence. If you have already told the caller "
+                "that a callback is being arranged, do not say it again."
             )
         )
 
@@ -157,26 +186,57 @@ class CollectCallbackDetails(AgentTask[CallbackDetails | None]):
         self.complete(None)
 
 
-def _create_support_ticket(product: str, issue_summary: str, details: CallbackDetails) -> str:
-    """STUB: nothing is sent to the support team yet.
+class TicketDeliveryError(Exception):
+    """The ticket could not be delivered to the support team."""
 
-    Replace the body with a real call (TxHelpdesk API, email-to-ticket, Slack...).
-    When you do, call context.disallow_interruptions() just before it so the caller
-    cannot cut the request off halfway.
+
+async def _create_support_ticket(product: str, issue_summary: str, details: CallbackDetails) -> str:
+    """Send the callback request to TICKET_WEBHOOK_URL and return the ticket reference.
+
+    Without a webhook this runs in DEMO mode: the request is only logged and nobody is notified.
+    To integrate TxHelpdesk, change the payload below to what its API or email-to-ticket address expects.
     """
-    reference = f"TKT-{uuid.uuid4().hex[:8].upper()}"
+    reference = f"TKT-{secrets.randbelow(1_000_000):06d}"
+
+    if not TICKET_WEBHOOK_URL:
+        logger.warning(
+            "TICKET (DEMO: TICKET_WEBHOOK_URL not set, nobody was notified) | ref=%s | product=%s | "
+            "summary=%s | caller=%s | number ends in %s",
+            reference, product, issue_summary, details.caller_name, details.callback_number[-4:],
+        )
+        return reference
+
+    payload = {
+        "text": (
+            f"New callback request {reference}\n"
+            f"Product: {product}\n"
+            f"Issue: {issue_summary}\n"
+            f"Caller: {details.caller_name}\n"
+            f"Callback number: {details.callback_number}"
+        )
+    }
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as http:
+            async with http.post(TICKET_WEBHOOK_URL, json=payload) as resp:
+                resp.raise_for_status()
+    except Exception as exc:
+        # Never log the exception text: it can contain the webhook URL
+        logger.error(
+            "TICKET FAILED | ref=%s | error=%s | status=%s",
+            reference, type(exc).__name__, getattr(exc, "status", None),
+        )
+        raise TicketDeliveryError(type(exc).__name__) from exc
+
     logger.info(
-        "TICKET (STUB, not sent anywhere) | ref=%s | product=%s | summary=%s | caller=%s | number ends in %s",
-        reference,
-        product,
-        issue_summary,
-        details.caller_name,
-        details.callback_number[-4:],
+        "TICKET SENT | ref=%s | product=%s | caller=%s | number ends in %s",
+        reference, product, details.caller_name, details.callback_number[-4:],
     )
     return reference
 
 
-# Agent personality: Telenetix tech support, Hindi + English
+# ---------------------------------------------------------------------------
+# Main Agent: Telenetix tech support (Hindi, English, Hinglish)
+# ---------------------------------------------------------------------------
 class Assistant(Agent):
     def __init__(self, recording: bool = True) -> None:
         super().__init__(
@@ -208,15 +268,12 @@ class Assistant(Agent):
         self._recording = recording
 
     async def on_enter(self) -> None:
-        # session.say() speaks fixed text, which is what you want for a notice
         greeting = "नमस्ते! Welcome to Telenetix support. "
         if self._recording:
             greeting += "This call may be recorded for quality and training purposes. "
         greeting += "How can I help you today?"
-        await self.session.say(greeting)
+        await self.session.say(greeting, allow_interruptions=False)
 
-    # The @function_tool decorator registers this method as a tool the LLM can call.
-    # The docstring is what the LLM reads to decide when and how to use it.
     @function_tool()
     async def lookup_troubleshooting_steps(
         self,
@@ -282,7 +339,6 @@ class Assistant(Agent):
         logger.info("TOOL request_human_callback | product=%s | summary=%s", product, issue_summary)
 
         # The task takes over the conversation until it completes, then returns its result.
-        # Copying the chat context without the instructions keeps the history but drops the main prompt.
         details = await CollectCallbackDetails(
             chat_ctx=self.chat_ctx.copy(exclude_instructions=True),
         )
@@ -296,15 +352,45 @@ class Assistant(Agent):
                 ),
             }
 
-        reference = _create_support_ticket(product, issue_summary, details)
+        # From here the request is being saved and confirmed: don't let a stray "okay" cut it off.
+        try:
+            context.disallow_interruptions()
+        except RuntimeError:
+            pass  # this turn was already interrupted; carry on without the protection
+
+        try:
+            reference = await _create_support_ticket(_find_product(product) or product, issue_summary, details)
+        except TicketDeliveryError:
+            return {
+                "status": "ticket_failed",
+                "instruction": (
+                    "The request could not be saved. Apologise in one short sentence and ask the caller "
+                    "to contact Telenetix support directly. Do not promise a callback."
+                ),
+            }
+
         return {
             "status": "ticket_created",
             "ticket_reference": reference,
+            "spoken_reference": " ".join(reference.split("-")[1]),
             "instruction": (
-                "Tell the caller the ticket reference and that a human support engineer will follow up. "
-                "Do not promise a specific time."
+                "In at most two short sentences: read the ticket number from spoken_reference digit by digit "
+                "and say that a human support engineer will follow up. Do not promise a specific time."
             ),
         }
+
+
+def _availability_logger(kind: str):
+    """Log when a fallback adapter marks a provider unavailable, or when it recovers."""
+
+    def _handler(ev) -> None:
+        provider = getattr(ev, kind, None)
+        logger.warning(
+            "FALLBACK | %s %s | available=%s",
+            kind.upper(), getattr(provider, "label", provider), getattr(ev, "available", None),
+        )
+
+    return _handler
 
 
 server = AgentServer()
@@ -312,51 +398,125 @@ server = AgentServer()
 
 @server.rtc_session()
 async def entrypoint(ctx: JobContext):
-    # Decide recording BEFORE the session starts: LiveKit can't change it mid-call
     recording = _should_record(ctx)
 
-    # Load VAD once so it can be reused
-    vad = silero.VAD.load()
+    if not TICKET_WEBHOOK_URL:
+        logger.warning(
+            "TICKET_WEBHOOK_URL is not set: callback requests are only logged and nobody is notified. "
+            "Do not use with real callers."
+        )
 
-    session = AgentSession(
-        # LLM with fallback: OpenAI primary, Gemini backup
-        llm=llm.FallbackAdapter(
-            [
-                inference.LLM(model="openai/gpt-4.1-mini"),
-                inference.LLM(model="google/gemini-2.5-flash"),
-            ]
-        ),
-        # STT with fallback: both understand Hindi, English and Hinglish (multi mode)
-        stt=stt.FallbackAdapter(
-            [
-                inference.STT.from_model_string("deepgram/nova-3:multi"),
-                inference.STT(model="deepgram/flux-general-multi", language="multi"),
-            ]
-        ),
-        # TTS with fallback: Cartesia Hindi voice primary, Inworld backup
-        tts=tts.FallbackAdapter(
-            [
-                inference.TTS(
-                    model="cartesia/sonic-3.6",
-                    voice="4877b818-c7fe-4c89-b1cf-eadf8e23da72",
-                    language="hi",
-                ),
-                inference.TTS.from_model_string("inworld/inworld-tts-1"),
-            ]
-        ),
-        vad=vad,
-        # Semantic turn detection (built into the SDK, runs on LiveKit Inference).
-        # Preemptive generation is already on by default in this SDK version,
-        # so no extra flag is needed.
-        turn_handling=TurnHandlingOptions(
-            turn_detection=inference.TurnDetector(),
-        ),
-        # MCP servers: not used yet. If Telenetix exposes TxHelpdesk or the CRM through
-        # an MCP server, add mcp_servers=[mcp.MCPServerHTTP(url="...")] here.
+    # Pre-create and prewarm Sarvam TTS so the first utterance skips TLS handshake latency
+    sarvam_tts = sarvam.TTS(
+        model="bulbul:v4-flash",
+        target_language_code="hi-IN",
+        speaker="ritu_hi_customer",
+        speech_sample_rate=24000,
+        pace=0.95,
+        min_buffer_size=30,
+        output_audio_codec="linear16",
+    )
+    sarvam_tts.prewarm()
+
+    @sarvam_tts.on("metrics_collected")
+    def _on_tts_metrics(m):
+        if getattr(m, "type", "") != "tts_metrics":
+            return
+        logger.info(
+            "TTS | ttfb=%s s | connection_reused=%s | acquire_time=%s s | cancelled=%s",
+            getattr(m, "ttfb", None),
+            getattr(m, "connection_reused", None),
+            getattr(m, "acquire_time", None),
+            getattr(m, "cancelled", None),
+        )
+
+    # Tighten connection timeouts so FallbackAdapter switches quickly if a provider stalls
+    conn_options = SessionConnectOptions(
+        stt_conn_options=APIConnectOptions(timeout=5.0),
+        tts_conn_options=APIConnectOptions(max_retry=1, timeout=5.0),
+        llm_conn_options=APIConnectOptions(max_retry=1, timeout=8.0),
+        max_unrecoverable_errors=3,
     )
 
-    # --- Metrics: per-turn latency ---
-    # Fires every time a message (the caller's or the agent's) is added to the conversation
+    # LLM: Sarvam 105B Conversations primary, OpenAI + Gemini backups
+    llm_adapter = llm.FallbackAdapter(
+        [
+            sarvam.LLM(model="sarvam-105b-conversations"),
+            inference.LLM(model="openai/gpt-4.1-mini"),
+            inference.LLM(model="google/gemini-2.5-flash"),
+        ],
+        attempt_timeout=6.0,
+    )
+    # STT: Sarvam Saaras v4 realtime primary, Deepgram Nova-3 backup
+    stt_adapter = stt.FallbackAdapter(
+        [
+            sarvam.STTRealtime(
+                model="saaras:v4",
+                language=STT_LANGUAGE,
+                mode="codemix",
+                stream_type="fast",
+                keyterms=TELENETIX_KEYTERMS,
+            ),
+            inference.STT.from_model_string("deepgram/nova-3:multi"),
+        ]
+    )
+    # TTS: Sarvam Bulbul v4 Flash primary, Cartesia Hindi backup
+    tts_adapter = tts.FallbackAdapter(
+        [
+            sarvam_tts,
+            inference.TTS(
+                model="cartesia/sonic-3.6",
+                voice="4877b818-c7fe-4c89-b1cf-eadf8e23da72",
+                language="hi",
+            ),
+        ]
+    )
+
+    llm_adapter.on("llm_availability_changed", _availability_logger("llm"))
+    stt_adapter.on("stt_availability_changed", _availability_logger("stt"))
+    tts_adapter.on("tts_availability_changed", _availability_logger("tts"))
+
+    session = AgentSession(
+        stt=stt_adapter,
+        llm=llm_adapter,
+        tts=tts_adapter,
+        # No local VAD: Sarvam STT's server-side VAD controls turn-taking
+        vad=None,
+        turn_handling={
+            "turn_detection": "stt",
+            "endpointing": {"mode": "fixed", "min_delay": 0.2, "max_delay": 2.0},
+            "interruption": {
+                "enabled": True,
+                "mode": "vad",
+                "min_words": 1,
+                "false_interruption_timeout": 1.3,
+                "resume_false_interruption": True,
+            },
+            "preemptive_generation": {"enabled": True},
+        },
+        user_away_timeout=30.0,
+        conn_options=conn_options,
+    )
+
+    @session.on("error")
+    def _on_session_error(ev):
+        err = getattr(ev, "error", ev)
+        logger.error("SESSION ERROR | %s: %s", type(err).__name__, err)
+
+    @session.on("agent_false_interruption")
+    def _on_false_interruption(ev):
+        logger.warning("FALSE INTERRUPTION | resumed=%s", getattr(ev, "resumed", None))
+
+    @session.on("user_state_changed")
+    def _on_user_state_changed(ev):
+        if ev.new_state == "away":
+            session.generate_reply(
+                instructions=(
+                    "The caller has been silent for a while. In one short sentence, check whether they "
+                    "are still there or need more time, in the language they have been using."
+                )
+            )
+
     @session.on("conversation_item_added")
     def _on_conversation_item_added(ev: ConversationItemAddedEvent):
         if not isinstance(ev.item, ChatMessage):
@@ -376,7 +536,6 @@ async def entrypoint(ctx: JobContext):
                 m.get("tts_node_ttfb"),
             )
 
-    # --- Metrics: usage summary when the session ends ---
     async def log_usage():
         for u in session.usage.model_usage:
             logger.info(
@@ -396,10 +555,10 @@ async def entrypoint(ctx: JobContext):
         room=ctx.room,
         room_options=room_io.RoomOptions(
             audio_input=room_io.AudioInputOptions(
-                noise_cancellation=noise_cancellation.BVC(),  # Background voice cancellation
+                noise_cancellation=noise_cancellation.BVC(),
             ),
         ),
-        record=recording,  # fixed for the whole session
+        record=recording,
     )
 
 
